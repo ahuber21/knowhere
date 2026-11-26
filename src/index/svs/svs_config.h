@@ -258,6 +258,9 @@ class SvsGemConfig : public BaseConfig {
     CFG_INT svs_search_window_size;
     // Coarse clusters probed per query token when routing search.
     CFG_INT gem_router_nprobe;
+    // Path to a codebook pretrained by GemTrainingData. Empty: train it from the segment
+    // data during Train() as before.
+    CFG_STRING gem_codebook_path;
     KNOWHERE_DECLARE_CONFIG(SvsGemConfig) {
         KNOWHERE_CONFIG_DECLARE_FIELD(svs_graph_max_degree)
             .description("maximum degree of the GEM graph.")
@@ -301,6 +304,10 @@ class SvsGemConfig : public BaseConfig {
             .set_default(4)
             .set_range(0, 1000000)
             .for_search();
+        KNOWHERE_CONFIG_DECLARE_FIELD(gem_codebook_path)
+            .description("path to a pretrained codebook. Empty trains it from the segment data.")
+            .allow_empty_without_default()
+            .for_train();
     }
 };
 

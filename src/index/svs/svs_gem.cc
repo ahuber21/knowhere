@@ -11,15 +11,17 @@
 
 #if defined(KNOWHERE_WITH_SVS) && defined(FAISS_SVS_HAS_GEM)
 
-#include <type_traits>
+#include <fstream>
 #include <limits>
 #include <optional>
+#include <type_traits>
 
 #include "common/metric.h"
 #include "faiss/cppcontrib/knowhere/impl/CountSizeIOWriter.h"
 #include "faiss/index_io.h"
 #include "faiss/svs/IndexSVSGem.h"
 #include "folly/ScopeGuard.h"
+#include "index/svs/svs_config.h"
 #include "io/memory_io.h"
 #include "knowhere/bitsetview_idselector.h"
 #include "knowhere/comp/index_param.h"
@@ -30,7 +32,6 @@
 #include "knowhere/index/index_factory.h"
 #include "knowhere/log.h"
 #include "knowhere/utils.h"
-#include "index/svs/svs_config.h"
 
 namespace knowhere {
 
@@ -89,18 +90,77 @@ class SvsGemIndexNode : public IndexNode {
 
     Status
     Train(const DataSetPtr dataset, std::shared_ptr<Config> cfg, bool use_knowhere_build_pool) override {
-        return Status::not_implemented;
+        const SvsGemConfig& g_cfg = static_cast<const SvsGemConfig&>(*cfg);
+
+        if (g_cfg.emb_list_strategy.value_or("") != meta::EMB_LIST_STRATEGY_GEM) {
+            LOG_KNOWHERE_ERROR_ << "SVS_GEM requires emb_list_strategy=gem";
+            return Status::invalid_args;
+        }
+
+        const auto codebook_path = g_cfg.gem_codebook_path.value_or("");
+        if (!codebook_path.empty()) {
+            std::ifstream in(codebook_path, std::ios::binary);
+            if (!in) {
+                LOG_KNOWHERE_ERROR_ << "SVS_GEM: failed to open gem_codebook_path '" << codebook_path << "'";
+                return Status::invalid_args;
+            }
+            svs_runtime::GemTrainingData* raw = nullptr;
+            auto status = svs_runtime::GemTrainingData::load(&raw, in);
+            if (!status.ok()) {
+                LOG_KNOWHERE_ERROR_ << "SVS_GEM: failed to load gem_codebook_path '" << codebook_path
+                                    << "': " << status.message();
+                return Status::invalid_args;
+            }
+            training_data_.reset(raw);
+            return Status::success;
+        }
+
+        const size_t* lims = dataset->Get<const size_t*>(meta::EMB_LIST_OFFSET);
+        if (lims == nullptr) {
+            LOG_KNOWHERE_ERROR_ << "SVS_GEM requires emb_list data (missing EMB_LIST_OFFSET)";
+            return Status::invalid_args;
+        }
+        size_t num_docs = 0;
+        try {
+            num_docs = GetEmbListCount(dataset);
+        } catch (const std::exception& e) {
+            LOG_KNOWHERE_ERROR_ << "SVS_GEM: " << e.what();
+            return Status::invalid_args;
+        }
+
+        const auto dim = dataset->GetDim();
+        const auto* tokens = static_cast<const float*>(dataset->GetTensor());
+        svs_runtime::GemTrainingParameters train_params{
+            .num_centroids = static_cast<size_t>(g_cfg.gem_num_centroids.value()),
+        };
+
+        svs_runtime::GemTrainingData* raw = nullptr;
+        svs_runtime::Status status;
+        if (use_knowhere_build_pool) {
+            KnowhereGemBuildThreadPool pool(ThreadPool::GetGlobalBuildThreadPool());
+            status = svs_runtime::GemTrainingData::build(&raw, static_cast<size_t>(dim), num_docs, tokens, lims, pool,
+                                                         train_params);
+        } else {
+            train_params.num_threads = GetBuildThreadPoolSize();
+            status = svs_runtime::GemTrainingData::build(&raw, static_cast<size_t>(dim), num_docs, tokens, lims,
+                                                         train_params);
+        }
+        if (!status.ok()) {
+            LOG_KNOWHERE_ERROR_ << "SVS GEM codebook train error: " << status.message();
+            return Status::faiss_inner_error;
+        }
+        training_data_.reset(raw);
+
+        return Status::success;
     }
 
     Status
     Add(const DataSetPtr dataset, std::shared_ptr<Config> cfg, bool use_knowhere_build_pool) override {
-        LOG_KNOWHERE_ERROR_ << "SVS_GEM does not support incremental add; a segment gets GEM only once it seals.";
-        return Status::not_implemented;
-    }
+        if (!training_data_) {
+            LOG_KNOWHERE_ERROR_ << "SVS_GEM add called before a successful train.";
+            return Status::empty_index;
+        }
 
-    Status
-    Build(const DataSetPtr dataset, std::shared_ptr<Config> cfg, bool use_knowhere_build_pool,
-          milvus::OpContext* op_context) override {
         const SvsGemConfig& g_cfg = static_cast<const SvsGemConfig&>(*cfg);
 
         if (g_cfg.emb_list_strategy.value_or("") != meta::EMB_LIST_STRATEGY_GEM) {
@@ -146,12 +206,15 @@ class SvsGemIndexNode : public IndexNode {
                 // idx (and its borrowed pointer) must not outlive pool; clear it before either goes
                 // out of scope, on the exception path too.
                 auto clear_pool = folly::makeGuard([&] { idx->build_thread_pool = nullptr; });
-                idx->build(static_cast<faiss::idx_t>(num_docs), tokens, lims);
+                idx->build(static_cast<faiss::idx_t>(num_docs), tokens, lims, training_data_.get());
             } else {
                 idx->num_threads = GetBuildThreadPoolSize();
-                idx->build(static_cast<faiss::idx_t>(num_docs), tokens, lims);
+                idx->build(static_cast<faiss::idx_t>(num_docs), tokens, lims, training_data_.get());
             }
             index_ = std::move(idx);
+            // The index blob embeds the fp32 centroids it was built with; the standalone codebook
+            // is no longer needed once build() has consumed it.
+            training_data_.reset();
         } catch (const std::exception& e) {
             LOG_KNOWHERE_ERROR_ << "SVS GEM build error: " << e.what();
             return Status::faiss_inner_error;
@@ -200,8 +263,8 @@ class SvsGemIndexNode : public IndexNode {
         auto distances = std::make_unique<float[]>(k * num_queries);
 
         faiss::SearchParametersSVSGem sp;
-        sp.search_window_size = std::max(static_cast<size_t>(g_cfg.svs_search_window_size.value()),
-                                         static_cast<size_t>(k));
+        sp.search_window_size =
+            std::max(static_cast<size_t>(g_cfg.svs_search_window_size.value()), static_cast<size_t>(k));
         sp.router_nprobe = static_cast<size_t>(g_cfg.gem_router_nprobe.value());
         std::unique_ptr<BitsetViewIDSelector> bw_idselector;
         if (!bitset.empty() || bitset.num_bits() != 0) {
@@ -370,9 +433,25 @@ class SvsGemIndexNode : public IndexNode {
 
  protected:
     std::unique_ptr<faiss::IndexSVSGem> index_;
+
+ private:
+    // Mirrors faiss::IndexSVSGem::Deleter: GemTrainingData is freed through its own
+    // destroy(), not delete, to stay on the allocator the runtime created it with.
+    struct TrainingDataDeleter {
+        void
+        operator()(svs_runtime::GemTrainingData* p) const noexcept {
+            if (p) {
+                svs_runtime::GemTrainingData::destroy(p);
+            }
+        }
+    };
+    // Set by Train(), consumed and cleared by a successful Add(); holds the codebook
+    // between the two calls the default IndexNode::Build makes.
+    std::unique_ptr<svs_runtime::GemTrainingData, TrainingDataDeleter> training_data_;
 };
 
-KNOWHERE_SIMPLE_REGISTER_GLOBAL(SVS_GEM, SvsGemIndexNode, fp32, knowhere::feature::EMB_LIST | knowhere::feature::FLOAT32)
+KNOWHERE_SIMPLE_REGISTER_GLOBAL(SVS_GEM, SvsGemIndexNode, fp32,
+                                knowhere::feature::EMB_LIST | knowhere::feature::FLOAT32)
 
 }  // namespace knowhere
 

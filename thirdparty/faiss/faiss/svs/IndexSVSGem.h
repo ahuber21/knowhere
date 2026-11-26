@@ -70,6 +70,14 @@ struct IndexSVSGem : Index {
     // each.
     void build(idx_t n_docs, const float* tokens, const size_t* offsets);
 
+    // As above, but from a codebook already trained by GemTrainingData: no
+    // k-means runs. training_data is borrowed for this call only.
+    void build(
+            idx_t n_docs,
+            const float* tokens,
+            const size_t* offsets,
+            const svs_runtime::GemTrainingData* training_data);
+
     // distances: qChamfer, smaller is closer. Missing results get label -1.
     // params->sel filters doc ids.
     void search_sets(

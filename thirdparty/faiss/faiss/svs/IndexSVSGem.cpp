@@ -44,6 +44,29 @@ svs_runtime::GemTransportStart to_svs_gem_transport_start(int start) {
                     start);
     }
 }
+
+svs_runtime::GemBuildParameters to_gem_build_params(const IndexSVSGem& idx) {
+    return svs_runtime::GemBuildParameters{
+            .num_centroids = idx.num_centroids,
+            .graph_max_degree = idx.graph_max_degree,
+            .construction_window_size = idx.construction_window_size,
+            .alpha = idx.alpha,
+            .prune_to = idx.prune_to,
+            .max_candidate_pool_size = idx.max_candidate_pool_size,
+            .start = to_svs_gem_transport_start(idx.transport_start),
+            .build_router = idx.build_router,
+            .route_inserts = idx.route_inserts,
+            .seed = idx.seed,
+            .num_threads = idx.num_threads,
+    };
+}
+
+svs_runtime::GemSearchParameters to_gem_default_search(const IndexSVSGem& idx) {
+    return svs_runtime::GemSearchParameters{
+            .search_window_size = idx.search_window_size,
+            .router_nprobe = idx.router_nprobe,
+    };
+}
 } // namespace
 
 IndexSVSGem::IndexSVSGem() = default;
@@ -64,23 +87,8 @@ void IndexSVSGem::build(idx_t n_docs, const float* tokens, const size_t* offsets
     FAISS_THROW_IF_NOT_MSG(
             n_docs >= 0, "IndexSVSGem::build: n_docs must be >= 0");
 
-    auto build_params = svs_runtime::GemBuildParameters{
-            .num_centroids = num_centroids,
-            .graph_max_degree = graph_max_degree,
-            .construction_window_size = construction_window_size,
-            .alpha = alpha,
-            .prune_to = prune_to,
-            .max_candidate_pool_size = max_candidate_pool_size,
-            .start = to_svs_gem_transport_start(transport_start),
-            .build_router = build_router,
-            .route_inserts = route_inserts,
-            .seed = seed,
-            .num_threads = num_threads,
-    };
-    auto default_search = svs_runtime::GemSearchParameters{
-            .search_window_size = search_window_size,
-            .router_nprobe = router_nprobe,
-    };
+    auto build_params = to_gem_build_params(*this);
+    auto default_search = to_gem_default_search(*this);
 
     svs_runtime::GemIndex* raw = nullptr;
     auto status = build_thread_pool != nullptr
@@ -99,6 +107,49 @@ void IndexSVSGem::build(idx_t n_docs, const float* tokens, const size_t* offsets
                       static_cast<size_t>(n_docs),
                       tokens,
                       offsets,
+                      build_params,
+                      default_search);
+    if (!status.ok()) {
+        FAISS_THROW_MSG(status.message());
+    }
+    impl.reset(raw);
+    ntotal = n_docs;
+    is_trained = true;
+}
+
+void IndexSVSGem::build(
+        idx_t n_docs,
+        const float* tokens,
+        const size_t* offsets,
+        const svs_runtime::GemTrainingData* training_data) {
+    FAISS_THROW_IF_MSG(impl, "IndexSVSGem::build: index already built");
+    FAISS_THROW_IF_NOT_MSG(
+            n_docs >= 0, "IndexSVSGem::build: n_docs must be >= 0");
+    FAISS_THROW_IF_NOT_MSG(
+            training_data, "IndexSVSGem::build: training_data must not be null");
+
+    auto build_params = to_gem_build_params(*this);
+    auto default_search = to_gem_default_search(*this);
+
+    svs_runtime::GemIndex* raw = nullptr;
+    auto status = build_thread_pool != nullptr
+            ? svs_runtime::GemIndex::build(
+                      &raw,
+                      static_cast<size_t>(d),
+                      static_cast<size_t>(n_docs),
+                      tokens,
+                      offsets,
+                      training_data,
+                      *build_thread_pool,
+                      build_params,
+                      default_search)
+            : svs_runtime::GemIndex::build(
+                      &raw,
+                      static_cast<size_t>(d),
+                      static_cast<size_t>(n_docs),
+                      tokens,
+                      offsets,
+                      training_data,
                       build_params,
                       default_search);
     if (!status.ok()) {
