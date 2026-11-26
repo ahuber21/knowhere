@@ -37,6 +37,9 @@ namespace faiss {
 struct SearchParametersSVSGem : public SearchParameters {
     size_t search_window_size = 1000;
     size_t router_nprobe = 4;
+    // Request SVS's own exact MaxSim re-rank of the final window; see
+    // search_sets()'s native_rerank_applied for whether it actually ran.
+    bool native_rerank = false;
 };
 
 // Indexes whole token sets, so the single-vector add()/search() of Index throw;
@@ -53,6 +56,10 @@ struct IndexSVSGem : Index {
     bool build_router = true;
     bool route_inserts = false;
     uint32_t seed = 42;
+    // Opt-in: keeps a bf16 copy of the tokens so search_sets() can honor
+    // SearchParametersSVSGem::native_rerank. Build-time only, not serialized: a
+    // reloaded index's capability is discovered at search time instead.
+    bool keep_tokens_for_rerank = false;
     size_t num_threads = 0; // 0: runtime default
     // Borrowed: must outlive build(); never serialized. When set, build()
     // runs on it and num_threads is ignored.
@@ -86,10 +93,14 @@ struct IndexSVSGem : Index {
     // True once build_flat() has built, or a loaded record named the flat tier.
     bool is_flat_tier() const;
 
-    // distances: qChamfer (graph tier) or -MaxSim (flat tier), both
-    // smaller-is-closer, so callers need not branch on tier. Missing results
-    // get label -1. params->sel filters doc ids; the flat tier ignores params'
-    // search_window_size/router_nprobe.
+    // distances: qChamfer (graph tier), -MaxSim (flat tier, or graph tier with
+    // native_rerank applied), all smaller-is-closer, so callers need not branch
+    // on tier. Missing results get label -1. params->sel filters doc ids; the
+    // flat tier ignores params' search_window_size/router_nprobe.
+    // native_rerank_applied, if non-null, reports whether a native_rerank
+    // request was honored: always true for the flat tier (already exact), true
+    // for the graph tier when built with keep_tokens_for_rerank, false (with a
+    // transparent fallback to the plain qChamfer ranking) otherwise.
     void search_sets(
             idx_t n_queries,
             const float* query_tokens,
@@ -97,7 +108,8 @@ struct IndexSVSGem : Index {
             idx_t k,
             float* distances,
             idx_t* labels,
-            const SearchParameters* params = nullptr) const;
+            const SearchParameters* params = nullptr,
+            bool* native_rerank_applied = nullptr) const;
 
     size_t trained_num_centroids() const; // K; throws for the flat tier
     size_t memory_usage() const;

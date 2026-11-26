@@ -227,6 +227,7 @@ class SvsGemIndexNode : public IndexNode {
             idx->transport_start = transport_start.value();
             idx->build_router = g_cfg.gem_build_router.value();
             idx->route_inserts = g_cfg.gem_route_inserts.value();
+            idx->keep_tokens_for_rerank = g_cfg.gem_native_rerank.value();
 
             if (use_knowhere_build_pool) {
                 KnowhereGemBuildThreadPool pool(ThreadPool::GetGlobalBuildThreadPool());
@@ -294,29 +295,38 @@ class SvsGemIndexNode : public IndexNode {
         sp.search_window_size =
             std::max(static_cast<size_t>(g_cfg.svs_search_window_size.value()), static_cast<size_t>(k));
         sp.router_nprobe = static_cast<size_t>(g_cfg.gem_router_nprobe.value());
+        // emb_list_rerank is the gem strategy's own request forwarded unchanged through cfg;
+        // asking SVS here lets the strategy skip its own rerank when this is honored (see
+        // GEM_NATIVE_RERANK_APPLIED below) so exactly one rerank runs.
+        sp.native_rerank = g_cfg.emb_list_rerank.value_or(true);
         std::unique_ptr<BitsetViewIDSelector> bw_idselector;
         if (!bitset.empty() || bitset.num_bits() != 0) {
             bw_idselector = std::make_unique<BitsetViewIDSelector>(bitset);
             sp.sel = bw_idselector.get();
         }
 
+        bool native_rerank_applied = false;
         try {
             knowhere::checkCancellation(op_context);
             index_->search_sets(static_cast<faiss::idx_t>(num_queries), tokens, q_lims, k, distances.get(), ids.get(),
-                                &sp);
+                                &sp, &native_rerank_applied);
         } catch (const std::exception& e) {
             LOG_KNOWHERE_WARNING_ << "error inner faiss: " << e.what();
             return expected<DataSetPtr>::Err(Status::faiss_inner_error, e.what());
         }
 
-        // search_sets reports qChamfer distance (smaller is closer); MAX_SIM_IP expects larger is
-        // closer, and a missing result (-1 label) sorts last under that convention.
+        // search_sets reports qChamfer or -MaxSim distance (both smaller is closer); MAX_SIM_IP
+        // expects larger is closer, and a missing result (-1 label) sorts last under that
+        // convention. This negation is correct for native_rerank's -MaxSim too.
         for (int64_t i = 0; i < k * static_cast<int64_t>(num_queries); ++i) {
             distances[i] = (ids[i] < 0) ? -std::numeric_limits<float>::infinity() : -distances[i];
         }
 
         auto res = GenResultDataSet(static_cast<int64_t>(num_queries), k, std::move(ids), std::move(distances));
         MapSearchResultIdsToOutIds(res);
+        // Tells the gem emb_list strategy whether this result is already MaxSim-ranked, so it
+        // knows whether to run its own rerank; absent (false by default) for any other caller.
+        res->Set(meta::GEM_NATIVE_RERANK_APPLIED, native_rerank_applied);
         return res;
     }
 

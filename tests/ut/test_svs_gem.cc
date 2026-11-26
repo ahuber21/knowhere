@@ -723,4 +723,145 @@ TEST_CASE("Test SVS GEM record versioning", "[svs][gem]") {
     }
 }
 
+TEST_CASE("Test SVS GEM native rerank", "[svs][gem]") {
+    const int64_t num_docs = 200;
+    const int64_t dim = 16;
+    const int32_t topk = 5;
+
+    auto version = GenTestEmbListVersionList();
+    auto train_ds = GenGemEmbListDataSet(num_docs, dim, /*min_len=*/4, /*max_len=*/8, /*seed=*/123);
+    auto query_ds = GenGemEmbListDataSet(num_docs, dim, /*min_len=*/4, /*max_len=*/8, /*seed=*/123);
+
+    knowhere::Json conf;
+    conf[knowhere::meta::DIM] = dim;
+    conf[knowhere::meta::METRIC_TYPE] = knowhere::metric::MAX_SIM_IP;
+    conf[knowhere::meta::TOPK] = topk;
+    conf[knowhere::indexparam::RETRIEVAL_ANN_RATIO] = 10.0f;
+    conf["emb_list_strategy"] = "gem";
+    conf["gem_num_centroids"] = 32;
+
+    const auto* db_tokens = static_cast<const float*>(train_ds->GetTensor());
+    const auto* db_offsets = train_ds->Get<const size_t*>(knowhere::meta::EMB_LIST_OFFSET);
+    const auto* q_tokens = static_cast<const float*>(query_ds->GetTensor());
+    const auto* q_offsets = query_ds->Get<const size_t*>(knowhere::meta::EMB_LIST_OFFSET);
+
+    // Checks every returned (id, dist) against the exact brute-force MaxSim for that specific doc:
+    // valid regardless of which candidates ANN admitted into the rerank window. bf16 has ~0.4%
+    // relative error; this epsilon is generous for the score magnitudes this dataset produces.
+    auto check_scores_match_exact_maxsim = [&](const knowhere::DataSetPtr& result, float epsilon) {
+        const auto* ids = result->GetIds();
+        const auto* dists = result->GetDistance();
+        for (int64_t q = 0; q < num_docs; ++q) {
+            auto exact =
+                BruteForceMaxSim(dim, db_tokens, db_offsets, num_docs, q_tokens, q_offsets[q], q_offsets[q + 1]);
+            for (int32_t j = 0; j < topk; ++j) {
+                auto id = ids[q * topk + j];
+                if (id < 0) {
+                    continue;
+                }
+                auto it = std::find_if(exact.begin(), exact.end(), [&](const auto& p) { return p.second == id; });
+                REQUIRE(it != exact.end());
+                REQUIRE(std::abs(dists[q * topk + j] - it->first) < epsilon);
+            }
+        }
+    };
+
+    knowhere::Json native_conf = conf;
+    native_conf["gem_native_rerank"] = true;
+    auto idx_native =
+        knowhere::IndexFactory::Instance().Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_SVS_GEM, version);
+    REQUIRE(idx_native.has_value());
+    auto index_native = idx_native.value();
+    REQUIRE(index_native.Build(train_ds, native_conf) == knowhere::Status::success);
+
+    knowhere::Json fallback_conf = conf;
+    fallback_conf["gem_native_rerank"] = false;
+    auto idx_fallback =
+        knowhere::IndexFactory::Instance().Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_SVS_GEM, version);
+    REQUIRE(idx_fallback.has_value());
+    auto index_fallback = idx_fallback.value();
+    REQUIRE(index_fallback.Build(train_ds, fallback_conf) == knowhere::Status::success);
+
+    SECTION("Native rerank scores match exact MaxSim") {
+        auto res = index_native.Search(query_ds, native_conf, nullptr);
+        REQUIRE(res.has_value());
+        check_scores_match_exact_maxsim(res.value(), /*epsilon=*/0.5f);
+    }
+
+    SECTION("An index built without kept tokens falls back to Knowhere's own rerank, exactly") {
+        // fp32 CalcDistByStorageIds rerank has no bf16 error, so this tolerance is tight.
+        auto res = index_fallback.Search(query_ds, fallback_conf, nullptr);
+        REQUIRE(res.has_value());
+        check_scores_match_exact_maxsim(res.value(), /*epsilon=*/1e-3f);
+    }
+
+    SECTION("Native rerank and the Knowhere fallback agree on the same graph and candidates") {
+        // Same train_ds, same build params and seed, so the two builds produce the same graph and
+        // the same ann_k candidate window per query; only how the window gets reranked differs.
+        auto res_native = index_native.Search(query_ds, native_conf, nullptr);
+        auto res_fallback = index_fallback.Search(query_ds, fallback_conf, nullptr);
+        REQUIRE(res_native.has_value());
+        REQUIRE(res_fallback.has_value());
+
+        const auto* ids_native = res_native.value()->GetIds();
+        const auto* ids_fallback = res_fallback.value()->GetIds();
+        const auto* dists_native = res_native.value()->GetDistance();
+        const auto* dists_fallback = res_fallback.value()->GetDistance();
+        for (int64_t i = 0; i < num_docs * topk; ++i) {
+            REQUIRE(ids_native[i] == ids_fallback[i]);
+            // bf16 (native) vs fp32 (fallback): generous epsilon, see check_scores_match_exact_maxsim.
+            REQUIRE(std::abs(dists_native[i] - dists_fallback[i]) < 0.5f);
+        }
+    }
+
+    SECTION("emb_list_rerank=false returns the ANN candidates without reranking") {
+        auto reranked = index_native.Search(query_ds, native_conf, nullptr);
+        REQUIRE(reranked.has_value());
+
+        knowhere::Json unranked_conf = native_conf;
+        unranked_conf["emb_list_rerank"] = false;
+        auto unranked = index_native.Search(query_ds, unranked_conf, nullptr);
+        REQUIRE(unranked.has_value());
+
+        const auto* ids_u = unranked.value()->GetIds();
+        for (int64_t q = 0; q < num_docs; ++q) {
+            for (int32_t j = 0; j < topk; ++j) {
+                auto id = ids_u[q * topk + j];
+                REQUIRE((id == -1 || (id >= 0 && id < num_docs)));
+            }
+        }
+        // Toggling the flag must change what's returned: a qCH-ordered, unreranked window is not
+        // the same as the exact MaxSim ranking the other SECTIONs verify above.
+        const auto* ids_r = reranked.value()->GetIds();
+        const auto* dists_r = reranked.value()->GetDistance();
+        const auto* dists_u = unranked.value()->GetDistance();
+        bool any_different = false;
+        for (int64_t i = 0; i < num_docs * topk; ++i) {
+            if (ids_r[i] != ids_u[i] || std::abs(dists_r[i] - dists_u[i]) > 1e-6f) {
+                any_different = true;
+                break;
+            }
+        }
+        REQUIRE(any_different);
+    }
+
+    SECTION("Serialize/Deserialize keeps native rerank working") {
+        knowhere::BinarySet bs;
+        REQUIRE(index_native.Serialize(bs) == knowhere::Status::success);
+
+        auto idx2 =
+            knowhere::IndexFactory::Instance().Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_SVS_GEM, version);
+        REQUIRE(idx2.has_value());
+        auto index2 = idx2.value();
+        REQUIRE(index2.Deserialize(bs, native_conf) == knowhere::Status::success);
+
+        auto res = index2.Search(query_ds, native_conf, nullptr);
+        REQUIRE(res.has_value());
+        // Must still be true native rerank post-reload, not a lucky match with the qCH order:
+        // the faiss-level keep_tokens_for_rerank member is build-time-only and defaults to false
+        // after a fresh load, so this also exercises search_sets' per-call capability discovery.
+        check_scores_match_exact_maxsim(res.value(), /*epsilon=*/0.5f);
+    }
+}
+
 #endif  // defined(KNOWHERE_WITH_SVS) && defined(FAISS_SVS_HAS_GEM)

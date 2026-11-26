@@ -57,6 +57,7 @@ svs_runtime::GemBuildParameters to_gem_build_params(const IndexSVSGem& idx) {
             .build_router = idx.build_router,
             .route_inserts = idx.route_inserts,
             .seed = idx.seed,
+            .keep_tokens_for_rerank = idx.keep_tokens_for_rerank,
             .num_threads = idx.num_threads,
     };
 }
@@ -195,7 +196,8 @@ void IndexSVSGem::search_sets(
         idx_t k,
         float* distances,
         idx_t* labels,
-        const SearchParameters* params) const {
+        const SearchParameters* params,
+        bool* native_rerank_applied) const {
     FAISS_THROW_IF_NOT_MSG(
             impl || flat_impl, "IndexSVSGem::search_sets: index not built");
     FAISS_THROW_IF_NOT(k > 0);
@@ -217,6 +219,11 @@ void IndexSVSGem::search_sets(
         if (!status.ok()) {
             FAISS_THROW_MSG(status.message());
         }
+        // The flat tier is exact brute-force MaxSim already: there is no
+        // unreranked mode to fall back to, so any rerank request is satisfied.
+        if (native_rerank_applied) {
+            *native_rerank_applied = true;
+        }
         return;
     }
 
@@ -224,10 +231,13 @@ void IndexSVSGem::search_sets(
             .search_window_size = search_window_size,
             .router_nprobe = router_nprobe,
     };
+    bool requested_native_rerank = false;
     if (auto gem_params = dynamic_cast<const SearchParametersSVSGem*>(params)) {
         sp.search_window_size = gem_params->search_window_size;
         sp.router_nprobe = gem_params->router_nprobe;
+        requested_native_rerank = gem_params->native_rerank;
     }
+    sp.native_rerank = requested_native_rerank;
 
     auto status = impl->search(
             static_cast<size_t>(n_queries),
@@ -239,8 +249,32 @@ void IndexSVSGem::search_sets(
                     labels, static_cast<size_t>(n_queries * k)),
             &sp,
             id_filter.get());
+
+    bool applied = requested_native_rerank && status.ok();
+    if (requested_native_rerank && !status.ok() &&
+        status.code == svs_runtime::ErrorCode::INVALID_ARGUMENT) {
+        // Built without keep_tokens_for_rerank: retry unreranked rather than
+        // throwing, so a caller that doesn't track this index's build-time
+        // flag still gets a result; the first attempt did no search work. Any
+        // other failure falls through and throws below, unchanged.
+        sp.native_rerank = false;
+        status = impl->search(
+                static_cast<size_t>(n_queries),
+                query_tokens,
+                query_offsets,
+                static_cast<size_t>(k),
+                distances,
+                convert_output_buffer<size_t>(
+                        labels, static_cast<size_t>(n_queries * k)),
+                &sp,
+                id_filter.get());
+        applied = false;
+    }
     if (!status.ok()) {
         FAISS_THROW_MSG(status.message());
+    }
+    if (native_rerank_applied) {
+        *native_rerank_applied = applied;
     }
 }
 

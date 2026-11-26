@@ -130,6 +130,10 @@ constexpr const char* EMB_LIST_META = "EMB_LIST_META";
 constexpr const char* EMB_LIST_OFFSET = "EMB_LIST_OFFSET";
 constexpr const char* EMB_LIST_COUNT = "EMB_LIST_COUNT";
 constexpr const char* EMB_LIST_RAW_INDEX = "EMB_LIST_RAW_INDEX";
+// SVS_GEM-local echo: set by SvsGemIndexNode::Search on its result dataset, read by the gem
+// emb_list strategy to skip its own rerank when SVS already returned the exact MaxSim ranking.
+// Absent (false by default) for every other base index.
+constexpr const char* GEM_NATIVE_RERANK_APPLIED = "GEM_NATIVE_RERANK_APPLIED";
 
 // emb list strategy types
 constexpr const char* EMB_LIST_STRATEGY_TOKENANN = "tokenann";

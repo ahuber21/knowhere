@@ -266,6 +266,10 @@ class SvsGemConfig : public BaseConfig {
     // segment.maxSize x 0.85 (in docs): too high sends full segments to the flat tier,
     // too low makes small segments pay for a GEM build they don't need.
     CFG_INT gem_flat_tier_max_docs;
+    // Keep a bf16 copy of the built tokens so search can satisfy emb_list_rerank with SVS's
+    // own exact MaxSim re-rank instead of Knowhere's. Costs +50% of the fp32 token store
+    // (about 15 GB at 1M passages). False reproduces pre-native-rerank behavior.
+    CFG_BOOL gem_native_rerank;
     KNOWHERE_DECLARE_CONFIG(SvsGemConfig) {
         KNOWHERE_CONFIG_DECLARE_FIELD(svs_graph_max_degree)
             .description("maximum degree of the GEM graph.")
@@ -317,6 +321,10 @@ class SvsGemConfig : public BaseConfig {
             .description("segments with fewer docs than this get the exact flat tier. 0: always GEM.")
             .set_default(0)
             .set_range(0, 1000000000)
+            .for_train();
+        KNOWHERE_CONFIG_DECLARE_FIELD(gem_native_rerank)
+            .description("keep bf16 tokens at build so search can use SVS's own native MaxSim rerank.")
+            .set_default(true)
             .for_train();
     }
 };
