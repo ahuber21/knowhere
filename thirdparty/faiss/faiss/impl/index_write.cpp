@@ -1245,9 +1245,16 @@ void write_index(const Index* idx, IOWriter* f, int io_flags) {
     }
 #ifdef FAISS_SVS_HAS_GEM
     else if (const IndexSVSGem* svs_gem = dynamic_cast<const IndexSVSGem*>(idx)) {
-        uint32_t h = fourcc("ISGM");
+        // ISGV: versioned record (header: uint32 version, uint8 tier; 0 flat, 1
+        // graph). IndexSVSGem owns both tiers, so this is the only class that
+        // writes a GEM fourcc; the reader always gets back one IndexSVSGem to
+        // dynamic_cast against. The legacy ISGM record (no version/tier header)
+        // predates the flat tier and is read-only now.
+        uint32_t h = fourcc("ISGV");
         WRITE1(h);
         write_index_header(svs_gem, f);
+        // Written unconditionally so the record layout doesn't branch by tier;
+        // the flat tier ignores all of these on load.
         WRITE1(svs_gem->num_centroids);
         WRITE1(svs_gem->graph_max_degree);
         WRITE1(svs_gem->construction_window_size);
@@ -1262,8 +1269,14 @@ void write_index(const Index* idx, IOWriter* f, int io_flags) {
         WRITE1(svs_gem->search_window_size);
         WRITE1(svs_gem->router_nprobe);
 
-        // is_trained tracks impl exactly: build() sets both together, reset()
-        // clears both together, so it doubles as the "initialized" flag.
+        uint32_t record_version = 1;
+        WRITE1(record_version);
+        uint8_t tier = svs_gem->is_flat_tier() ? 0 : 1;
+        WRITE1(tier);
+
+        // is_trained tracks impl/flat_impl exactly: build()/build_flat() set
+        // both together, reset() clears both together, so it doubles as the
+        // "initialized" flag.
         bool initialized = svs_gem->is_trained;
         WRITE1(initialized);
         if (initialized) {

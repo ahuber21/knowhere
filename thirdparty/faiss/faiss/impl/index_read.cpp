@@ -3245,7 +3245,10 @@ std::unique_ptr<Index> read_index_up(IOReader* f, int io_flags) {
         idx = std::move(svs_ivf);
     }
 #ifdef FAISS_SVS_HAS_GEM
-    else if (h == fourcc("ISGM")) {
+    else if (h == fourcc("ISGM") || h == fourcc("ISGV")) {
+        // ISGM is the pre-versioning record: no version/tier header, always the
+        // graph tier. ISGV adds that header; IndexSVSGem owns both fourccs (see
+        // index_write.cpp).
         auto svs_gem = std::make_unique<IndexSVSGem>();
         read_index_header(*svs_gem, f);
         READ1(svs_gem->num_centroids);
@@ -3262,13 +3265,30 @@ std::unique_ptr<Index> read_index_up(IOReader* f, int io_flags) {
         READ1(svs_gem->search_window_size);
         READ1(svs_gem->router_nprobe);
 
+        bool flat_tier = false;
+        if (h == fourcc("ISGV")) {
+            uint32_t record_version;
+            READ1(record_version);
+            FAISS_THROW_IF_NOT_FMT(
+                    record_version == 1,
+                    "IndexSVSGem: unsupported ISGV record version %u",
+                    record_version);
+            uint8_t tier;
+            READ1(tier);
+            FAISS_THROW_IF_NOT_FMT(
+                    tier == 0 || tier == 1,
+                    "IndexSVSGem: unknown ISGV tier tag %u",
+                    (unsigned)tier);
+            flat_tier = (tier == 0);
+        }
+
         bool initialized;
         READ1_BOOL(initialized);
         if (initialized) {
             faiss::svs_io::ReaderStreambuf rbuf(
                     f, get_deserialization_vector_byte_limit());
             std::istream is(&rbuf);
-            svs_gem->deserialize_impl(is);
+            svs_gem->deserialize_impl(is, flat_tier);
         }
         idx = std::move(svs_gem);
     }

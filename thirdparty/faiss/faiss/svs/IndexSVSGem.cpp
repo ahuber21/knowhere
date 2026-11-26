@@ -82,6 +82,34 @@ void IndexSVSGem::Deleter::operator()(svs_runtime::GemIndex* p) const noexcept {
     }
 }
 
+void IndexSVSGem::FlatDeleter::operator()(svs_runtime::GemFlatIndex* p) const noexcept {
+    if (p) {
+        auto status = svs_runtime::GemFlatIndex::destroy(p);
+        FAISS_ASSERT(status.ok());
+    }
+}
+
+bool IndexSVSGem::is_flat_tier() const {
+    return static_cast<bool>(flat_impl);
+}
+
+void IndexSVSGem::build_flat(idx_t n_docs, const float* tokens, const size_t* offsets) {
+    FAISS_THROW_IF_MSG(
+            impl || flat_impl, "IndexSVSGem::build_flat: index already built");
+    FAISS_THROW_IF_NOT_MSG(
+            n_docs >= 0, "IndexSVSGem::build_flat: n_docs must be >= 0");
+
+    svs_runtime::GemFlatIndex* raw = nullptr;
+    auto status = svs_runtime::GemFlatIndex::build(
+            &raw, static_cast<size_t>(d), static_cast<size_t>(n_docs), tokens, offsets);
+    if (!status.ok()) {
+        FAISS_THROW_MSG(status.message());
+    }
+    flat_impl.reset(raw);
+    ntotal = n_docs;
+    is_trained = true;
+}
+
 void IndexSVSGem::build(idx_t n_docs, const float* tokens, const size_t* offsets) {
     FAISS_THROW_IF_MSG(impl, "IndexSVSGem::build: index already built");
     FAISS_THROW_IF_NOT_MSG(
@@ -168,8 +196,29 @@ void IndexSVSGem::search_sets(
         float* distances,
         idx_t* labels,
         const SearchParameters* params) const {
-    FAISS_THROW_IF_NOT_MSG(impl, "IndexSVSGem::search_sets: index not built");
+    FAISS_THROW_IF_NOT_MSG(
+            impl || flat_impl, "IndexSVSGem::search_sets: index not built");
     FAISS_THROW_IF_NOT(k > 0);
+
+    auto id_filter = make_faiss_id_filter(params);
+
+    if (flat_impl) {
+        // Gem-only params (search_window_size, router_nprobe) do not apply: no
+        // graph, no router.
+        auto status = flat_impl->search(
+                static_cast<size_t>(n_queries),
+                query_tokens,
+                query_offsets,
+                static_cast<size_t>(k),
+                distances,
+                convert_output_buffer<size_t>(
+                        labels, static_cast<size_t>(n_queries * k)),
+                id_filter.get());
+        if (!status.ok()) {
+            FAISS_THROW_MSG(status.message());
+        }
+        return;
+    }
 
     auto sp = svs_runtime::GemSearchParameters{
             .search_window_size = search_window_size,
@@ -180,7 +229,6 @@ void IndexSVSGem::search_sets(
         sp.router_nprobe = gem_params->router_nprobe;
     }
 
-    auto id_filter = make_faiss_id_filter(params);
     auto status = impl->search(
             static_cast<size_t>(n_queries),
             query_tokens,
@@ -198,11 +246,17 @@ void IndexSVSGem::search_sets(
 
 size_t IndexSVSGem::trained_num_centroids() const {
     FAISS_THROW_IF_NOT_MSG(
+            !flat_impl,
+            "IndexSVSGem::trained_num_centroids: flat tier has no centroids");
+    FAISS_THROW_IF_NOT_MSG(
             impl, "IndexSVSGem::trained_num_centroids: index not built");
     return impl->num_centroids();
 }
 
 size_t IndexSVSGem::memory_usage() const {
+    if (flat_impl) {
+        return flat_impl->get_memory_usage();
+    }
     return impl ? impl->get_memory_usage() : 0;
 }
 
@@ -223,22 +277,33 @@ void IndexSVSGem::search(
 
 void IndexSVSGem::reset() {
     impl.reset();
+    flat_impl.reset();
     is_trained = false;
     ntotal = 0;
 }
 
 void IndexSVSGem::serialize_impl(std::ostream& out) const {
     FAISS_THROW_IF_NOT_MSG(
-            impl, "IndexSVSGem::serialize_impl: index not built");
-    auto status = impl->save(out);
+            impl || flat_impl, "IndexSVSGem::serialize_impl: index not built");
+    auto status = flat_impl ? flat_impl->save(out) : impl->save(out);
     if (!status.ok()) {
         FAISS_THROW_MSG(status.message());
     }
 }
 
-void IndexSVSGem::deserialize_impl(std::istream& in) {
+void IndexSVSGem::deserialize_impl(std::istream& in, bool flat_tier) {
     FAISS_THROW_IF_MSG(
-            impl, "IndexSVSGem::deserialize_impl: index already loaded");
+            impl || flat_impl,
+            "IndexSVSGem::deserialize_impl: index already loaded");
+    if (flat_tier) {
+        svs_runtime::GemFlatIndex* raw = nullptr;
+        auto status = svs_runtime::GemFlatIndex::load(&raw, in);
+        if (!status.ok()) {
+            FAISS_THROW_MSG(status.message());
+        }
+        flat_impl.reset(raw);
+        return;
+    }
     svs_runtime::GemIndex* raw = nullptr;
     auto status = svs_runtime::GemIndex::load(&raw, in);
     if (!status.ok()) {

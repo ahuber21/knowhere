@@ -13,14 +13,19 @@
 
 #include <unistd.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <random>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "catch2/catch_test_macros.hpp"
@@ -124,6 +129,89 @@ GenGemEmbListDataSet(int64_t num_docs, int64_t dim, int min_len, int max_len, ui
     return ds;
 }
 
+// Exact brute-force MaxSim (sum over query tokens of the best inner product against any
+// token of the doc), for comparison with the flat tier's result. Returns (score, doc_id)
+// pairs sorted descending, matching MAX_SIM_IP's bigger-is-closer convention.
+std::vector<std::pair<float, int64_t>>
+BruteForceMaxSim(int64_t dim, const float* db_tokens, const size_t* db_offsets, int64_t num_docs, const float* q_tokens,
+                 size_t q_begin, size_t q_end) {
+    std::vector<std::pair<float, int64_t>> scores;
+    scores.reserve(num_docs);
+    for (int64_t d = 0; d < num_docs; ++d) {
+        float total = 0.0f;
+        for (size_t qi = q_begin; qi < q_end; ++qi) {
+            const float* qv = q_tokens + qi * static_cast<size_t>(dim);
+            float best = -std::numeric_limits<float>::infinity();
+            for (size_t di = db_offsets[d]; di < db_offsets[d + 1]; ++di) {
+                const float* dv = db_tokens + di * static_cast<size_t>(dim);
+                float ip = 0.0f;
+                for (int64_t k = 0; k < dim; ++k) {
+                    ip += qv[k] * dv[k];
+                }
+                best = std::max(best, ip);
+            }
+            total += best;
+        }
+        scores.emplace_back(total, d);
+    }
+    std::sort(scores.begin(), scores.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    return scores;
+}
+
+// A legacy ISGM blob plus the length of everything before the backend payload, so a test
+// can splice bytes in right after the scalar fields without re-deriving that offset by hand.
+struct LegacyIsgmBlob {
+    std::string bytes;
+    size_t header_len;  // bytes.substr(0, header_len) ends right after the "initialized" bool
+};
+
+// Builds a tiny real GEM graph index and serializes it using the pre-versioning ISGM
+// record layout (no version/tier header, fourcc "ISGM"), byte for byte matching what
+// index_write.cpp wrote before the flat tier was added. Verifies the reader still accepts
+// that legacy record, loading it as the GEM tier.
+LegacyIsgmBlob
+BuildLegacyIsgmBlob(int64_t dim, int64_t num_docs, const float* tokens, const size_t* offsets, size_t num_centroids) {
+    faiss::IndexSVSGem gem_idx(dim);
+    gem_idx.num_centroids = num_centroids;
+    gem_idx.num_threads = 1;
+    gem_idx.build(static_cast<faiss::idx_t>(num_docs), tokens, offsets);
+
+    std::ostringstream payload(std::ios::binary);
+    gem_idx.serialize_impl(payload);
+
+    std::ostringstream out(std::ios::binary);
+    auto write = [&](const auto& v) { out.write(reinterpret_cast<const char*>(&v), sizeof(v)); };
+    uint32_t fourcc = 'I' | ('S' << 8) | ('G' << 16) | ('M' << 24);
+    write(fourcc);
+    // read_index_header: d, ntotal, 2 unused idx_t, is_trained, metric_type (metric_arg
+    // only follows for metric_type > 1; IndexSVSGem always uses METRIC_INNER_PRODUCT = 0).
+    write(gem_idx.d);
+    write(gem_idx.ntotal);
+    faiss::idx_t dummy = 1 << 20;
+    write(dummy);
+    write(dummy);
+    write(gem_idx.is_trained);
+    write(gem_idx.metric_type);
+    write(gem_idx.num_centroids);
+    write(gem_idx.graph_max_degree);
+    write(gem_idx.construction_window_size);
+    write(gem_idx.alpha);
+    write(gem_idx.prune_to);
+    write(gem_idx.max_candidate_pool_size);
+    write(gem_idx.transport_start);
+    write(gem_idx.build_router);
+    write(gem_idx.route_inserts);
+    write(gem_idx.seed);
+    write(gem_idx.num_threads);
+    write(gem_idx.search_window_size);
+    write(gem_idx.router_nprobe);
+    write(gem_idx.is_trained);  // "initialized", which tracks is_trained exactly
+
+    const size_t header_len = static_cast<size_t>(out.tellp());
+    out << payload.str();
+    return LegacyIsgmBlob{out.str(), header_len};
+}
+
 }  // namespace
 
 TEST_CASE("Test SVS GEM Build and Search", "[svs][gem]") {
@@ -206,6 +294,66 @@ TEST_CASE("Test SVS GEM Build and Search", "[svs][gem]") {
         REQUIRE(idx2.has_value());
         auto index2 = idx2.value();
         REQUIRE(index2.Deserialize(bs, conf) == knowhere::Status::success);
+
+        auto res2 = index2.Search(query_ds, conf, nullptr);
+        REQUIRE(res2.has_value());
+
+        const auto rows = res1.value()->GetRows();
+        const auto* ids1 = res1.value()->GetIds();
+        const auto* ids2 = res2.value()->GetIds();
+        const auto* dists1 = res1.value()->GetDistance();
+        const auto* dists2 = res2.value()->GetDistance();
+        for (int64_t i = 0; i < rows * topk; ++i) {
+            REQUIRE(ids1[i] == ids2[i]);
+            REQUIRE(dists1[i] == dists2[i]);
+        }
+    }
+
+    SECTION("File-based serialize/deserialize round trip") {
+        auto res1 = index.Search(query_ds, conf, nullptr);
+        REQUIRE(res1.has_value());
+
+        knowhere::BinarySet bs;
+        REQUIRE(index.Serialize(bs) == knowhere::Status::success);
+        auto binary = bs.GetByName(index.Type());
+        REQUIRE(binary != nullptr);
+        // DeserializeFromFile's emb_list wrapper reads the doc-boundary metadata and the
+        // raw token store (GEM needs both for stage-2 rerank) from their own files,
+        // separate from the index blob; Deserialize(BinarySet) needs none of this.
+        auto meta_binary = bs.GetByName(knowhere::meta::EMB_LIST_META);
+        REQUIRE(meta_binary != nullptr);
+        auto raw_binary = bs.GetByName(knowhere::meta::EMB_LIST_RAW_INDEX);
+        REQUIRE(raw_binary != nullptr);
+
+        const auto path = std::filesystem::temp_directory_path() / "knowhere_gem_tier_file_roundtrip.index";
+        const auto meta_path = std::filesystem::temp_directory_path() / "knowhere_gem_tier_file_roundtrip.meta";
+        const auto raw_path = std::filesystem::temp_directory_path() / "knowhere_gem_tier_file_roundtrip.raw";
+        std::filesystem::remove(path);
+        std::filesystem::remove(meta_path);
+        std::filesystem::remove(raw_path);
+        {
+            std::ofstream out(path, std::ios::binary);
+            REQUIRE(out.is_open());
+            out.write(reinterpret_cast<const char*>(binary->data.get()), binary->size);
+            std::ofstream meta_out(meta_path, std::ios::binary);
+            REQUIRE(meta_out.is_open());
+            meta_out.write(reinterpret_cast<const char*>(meta_binary->data.get()), meta_binary->size);
+            std::ofstream raw_out(raw_path, std::ios::binary);
+            REQUIRE(raw_out.is_open());
+            raw_out.write(reinterpret_cast<const char*>(raw_binary->data.get()), raw_binary->size);
+        }
+
+        auto idx2 =
+            knowhere::IndexFactory::Instance().Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_SVS_GEM, version);
+        REQUIRE(idx2.has_value());
+        auto index2 = idx2.value();
+        auto load_conf = conf;
+        load_conf["emb_list_meta_file_path"] = meta_path.string();
+        load_conf["emb_list_raw_index_file_path"] = raw_path.string();
+        REQUIRE(index2.DeserializeFromFile(path.string(), load_conf) == knowhere::Status::success);
+        std::filesystem::remove(path);
+        std::filesystem::remove(meta_path);
+        std::filesystem::remove(raw_path);
 
         auto res2 = index2.Search(query_ds, conf, nullptr);
         REQUIRE(res2.has_value());
@@ -344,6 +492,234 @@ TEST_CASE("Test SVS GEM Build and Search", "[svs][gem]") {
         REQUIRE(idx3.has_value());
         auto index3 = idx3.value();
         REQUIRE(index3.Build(train_ds, bad_conf) == knowhere::Status::invalid_args);
+    }
+}
+
+TEST_CASE("Test SVS GEM flat tier", "[svs][gem]") {
+    const int64_t num_docs = 20;
+    const int64_t dim = 16;
+    const int32_t topk = 5;
+
+    auto version = GenTestEmbListVersionList();
+    auto train_ds = GenGemEmbListDataSet(num_docs, dim, /*min_len=*/4, /*max_len=*/8, /*seed=*/7);
+    auto query_ds = GenGemEmbListDataSet(num_docs, dim, /*min_len=*/4, /*max_len=*/8, /*seed=*/7);
+
+    knowhere::Json conf;
+    conf[knowhere::meta::DIM] = dim;
+    conf[knowhere::meta::METRIC_TYPE] = knowhere::metric::MAX_SIM_IP;
+    conf[knowhere::meta::TOPK] = topk;
+    conf[knowhere::indexparam::RETRIEVAL_ANN_RATIO] = 10.0f;
+    conf["emb_list_strategy"] = "gem";
+    conf["gem_num_centroids"] = 8;
+    // num_docs (20) is below this, so the segment gets the flat tier.
+    conf["gem_flat_tier_max_docs"] = 100;
+
+    auto idx = knowhere::IndexFactory::Instance().Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_SVS_GEM, version);
+    REQUIRE(idx.has_value());
+    auto index = idx.value();
+    REQUIRE(index.Build(train_ds, conf) == knowhere::Status::success);
+    REQUIRE(index.Count() == num_docs);
+
+    const auto* db_tokens = static_cast<const float*>(train_ds->GetTensor());
+    const auto* db_offsets = train_ds->Get<const size_t*>(knowhere::meta::EMB_LIST_OFFSET);
+    const auto* q_tokens = static_cast<const float*>(query_ds->GetTensor());
+    const auto* q_offsets = query_ds->Get<const size_t*>(knowhere::meta::EMB_LIST_OFFSET);
+
+    auto check_exact = [&](const knowhere::DataSetPtr& result) {
+        const auto* ids = result->GetIds();
+        const auto* dists = result->GetDistance();
+        for (int64_t q = 0; q < num_docs; ++q) {
+            auto brute =
+                BruteForceMaxSim(dim, db_tokens, db_offsets, num_docs, q_tokens, q_offsets[q], q_offsets[q + 1]);
+            for (int32_t j = 0; j < topk; ++j) {
+                auto id = ids[q * topk + j];
+                REQUIRE(id == brute[j].second);
+                REQUIRE(std::abs(dists[q * topk + j] - brute[j].first) < 1e-3f);
+            }
+        }
+    };
+
+    SECTION("Exact MaxSim top-k against a brute-force reference") {
+        auto res = index.Search(query_ds, conf, nullptr);
+        REQUIRE(res.has_value());
+        check_exact(res.value());
+    }
+
+    SECTION("GEM-only search params are ignored") {
+        auto conf_with_gem_params = conf;
+        conf_with_gem_params["svs_search_window_size"] = 1;
+        conf_with_gem_params["gem_router_nprobe"] = 1;
+        auto res = index.Search(query_ds, conf_with_gem_params, nullptr);
+        REQUIRE(res.has_value());
+        check_exact(res.value());
+    }
+
+    SECTION("Binset serialize/deserialize round trip") {
+        knowhere::BinarySet bs;
+        REQUIRE(index.Serialize(bs) == knowhere::Status::success);
+
+        auto idx2 =
+            knowhere::IndexFactory::Instance().Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_SVS_GEM, version);
+        REQUIRE(idx2.has_value());
+        auto index2 = idx2.value();
+        REQUIRE(index2.Deserialize(bs, conf) == knowhere::Status::success);
+        REQUIRE(index2.Count() == num_docs);
+
+        auto res = index2.Search(query_ds, conf, nullptr);
+        REQUIRE(res.has_value());
+        check_exact(res.value());
+    }
+
+    SECTION("File-based serialize/deserialize round trip") {
+        knowhere::BinarySet bs;
+        REQUIRE(index.Serialize(bs) == knowhere::Status::success);
+        auto binary = bs.GetByName(index.Type());
+        REQUIRE(binary != nullptr);
+        auto meta_binary = bs.GetByName(knowhere::meta::EMB_LIST_META);
+        REQUIRE(meta_binary != nullptr);
+        auto raw_binary = bs.GetByName(knowhere::meta::EMB_LIST_RAW_INDEX);
+        REQUIRE(raw_binary != nullptr);
+
+        const auto path = std::filesystem::temp_directory_path() / "knowhere_gem_flat_tier_file_roundtrip.index";
+        const auto meta_path = std::filesystem::temp_directory_path() / "knowhere_gem_flat_tier_file_roundtrip.meta";
+        const auto raw_path = std::filesystem::temp_directory_path() / "knowhere_gem_flat_tier_file_roundtrip.raw";
+        std::filesystem::remove(path);
+        std::filesystem::remove(meta_path);
+        std::filesystem::remove(raw_path);
+        {
+            std::ofstream out(path, std::ios::binary);
+            REQUIRE(out.is_open());
+            out.write(reinterpret_cast<const char*>(binary->data.get()), binary->size);
+            std::ofstream meta_out(meta_path, std::ios::binary);
+            REQUIRE(meta_out.is_open());
+            meta_out.write(reinterpret_cast<const char*>(meta_binary->data.get()), meta_binary->size);
+            std::ofstream raw_out(raw_path, std::ios::binary);
+            REQUIRE(raw_out.is_open());
+            raw_out.write(reinterpret_cast<const char*>(raw_binary->data.get()), raw_binary->size);
+        }
+
+        auto idx2 =
+            knowhere::IndexFactory::Instance().Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_SVS_GEM, version);
+        REQUIRE(idx2.has_value());
+        auto index2 = idx2.value();
+        auto load_conf = conf;
+        load_conf["emb_list_meta_file_path"] = meta_path.string();
+        load_conf["emb_list_raw_index_file_path"] = raw_path.string();
+        REQUIRE(index2.DeserializeFromFile(path.string(), load_conf) == knowhere::Status::success);
+        REQUIRE(index2.Count() == num_docs);
+
+        auto res = index2.Search(query_ds, conf, nullptr);
+        REQUIRE(res.has_value());
+        check_exact(res.value());
+        std::filesystem::remove(path);
+        std::filesystem::remove(meta_path);
+        std::filesystem::remove(raw_path);
+    }
+}
+
+TEST_CASE("Test SVS GEM record versioning", "[svs][gem]") {
+    const int64_t num_docs = 30;
+    const int64_t dim = 16;
+    const int32_t topk = 5;
+
+    auto version = GenTestEmbListVersionList();
+    auto train_ds = GenGemEmbListDataSet(num_docs, dim, /*min_len=*/4, /*max_len=*/8, /*seed=*/11);
+    auto query_ds = GenGemEmbListDataSet(num_docs, dim, /*min_len=*/4, /*max_len=*/8, /*seed=*/11);
+
+    knowhere::Json conf;
+    conf[knowhere::meta::DIM] = dim;
+    conf[knowhere::meta::METRIC_TYPE] = knowhere::metric::MAX_SIM_IP;
+    conf[knowhere::meta::TOPK] = topk;
+    conf[knowhere::indexparam::RETRIEVAL_ANN_RATIO] = 10.0f;
+    conf["emb_list_strategy"] = "gem";
+    conf["gem_num_centroids"] = 8;
+
+    SECTION("A GEM segment at or above the threshold stays on the GEM tier") {
+        auto gem_conf = conf;
+        gem_conf["gem_flat_tier_max_docs"] = num_docs;  // threshold == num_docs: not below it
+
+        auto idx =
+            knowhere::IndexFactory::Instance().Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_SVS_GEM, version);
+        REQUIRE(idx.has_value());
+        auto index = idx.value();
+        REQUIRE(index.Build(train_ds, gem_conf) == knowhere::Status::success);
+
+        auto res = index.Search(query_ds, gem_conf, nullptr);
+        REQUIRE(res.has_value());
+        const auto* ids = res.value()->GetIds();
+        int64_t self_match = 0;
+        for (int64_t q = 0; q < num_docs; ++q) {
+            if (ids[q * topk] == q) {
+                self_match++;
+            }
+        }
+        REQUIRE(self_match >= num_docs * 9 / 10);
+    }
+
+    SECTION("A legacy ISGM blob (no version/tier header) loads as the GEM tier") {
+        // Build a real index first to get a binset with a valid EMB_LIST_META entry (the
+        // emb_list wrapper around Deserialize requires one), then swap in a hand-rolled
+        // pre-versioning ISGM payload for just the SVS_GEM blob.
+        auto idx0 =
+            knowhere::IndexFactory::Instance().Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_SVS_GEM, version);
+        REQUIRE(idx0.has_value());
+        auto index0 = idx0.value();
+        REQUIRE(index0.Build(train_ds, conf) == knowhere::Status::success);
+        knowhere::BinarySet bs;
+        REQUIRE(index0.Serialize(bs) == knowhere::Status::success);
+
+        const auto* tokens = static_cast<const float*>(train_ds->GetTensor());
+        const auto* offsets = train_ds->Get<const size_t*>(knowhere::meta::EMB_LIST_OFFSET);
+        auto legacy = BuildLegacyIsgmBlob(dim, num_docs, tokens, offsets, /*num_centroids=*/8);
+        std::shared_ptr<uint8_t[]> data(new uint8_t[legacy.bytes.size()]);
+        std::memcpy(data.get(), legacy.bytes.data(), legacy.bytes.size());
+        bs.Append(knowhere::IndexEnum::INDEX_SVS_GEM, data, legacy.bytes.size());
+
+        auto idx =
+            knowhere::IndexFactory::Instance().Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_SVS_GEM, version);
+        REQUIRE(idx.has_value());
+        auto index = idx.value();
+        REQUIRE(index.Deserialize(bs, conf) == knowhere::Status::success);
+        REQUIRE(index.Count() == num_docs);
+
+        auto res = index.Search(query_ds, conf, nullptr);
+        REQUIRE(res.has_value());
+    }
+
+    SECTION("An unknown ISGV record version fails with a clear error") {
+        const auto* tokens = static_cast<const float*>(train_ds->GetTensor());
+        const auto* offsets = train_ds->Get<const size_t*>(knowhere::meta::EMB_LIST_OFFSET);
+        auto legacy = BuildLegacyIsgmBlob(dim, num_docs, tokens, offsets, /*num_centroids=*/8);
+
+        // Rewrite the legacy blob's fourcc from ISGM to ISGV and splice in a bogus version
+        // (99) + a valid tier byte (1, GEM) right after the scalar GEM build-param fields,
+        // where the ISGV header puts them (see index_read.cpp's ISGM/ISGV branch).
+        REQUIRE(legacy.bytes.size() > 4);
+        legacy.bytes[0] = 'I';
+        legacy.bytes[1] = 'S';
+        legacy.bytes[2] = 'G';
+        legacy.bytes[3] = 'V';
+
+        uint32_t bad_version = 99;
+        uint8_t gem_tier = 1;
+        // header_len includes the "initialized" bool, which must stay last: splice the
+        // new version+tier bytes in just before it.
+        const size_t fields_end = legacy.header_len - sizeof(bool);
+        std::string with_version = legacy.bytes.substr(0, fields_end);
+        with_version.append(reinterpret_cast<const char*>(&bad_version), sizeof(bad_version));
+        with_version.append(reinterpret_cast<const char*>(&gem_tier), sizeof(gem_tier));
+        with_version.append(legacy.bytes.substr(fields_end));
+
+        knowhere::BinarySet bs;
+        std::shared_ptr<uint8_t[]> data(new uint8_t[with_version.size()]);
+        std::memcpy(data.get(), with_version.data(), with_version.size());
+        bs.Append(knowhere::IndexEnum::INDEX_SVS_GEM, data, with_version.size());
+
+        auto idx =
+            knowhere::IndexFactory::Instance().Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_SVS_GEM, version);
+        REQUIRE(idx.has_value());
+        auto index = idx.value();
+        REQUIRE(index.Deserialize(bs, conf) == knowhere::Status::faiss_inner_error);
     }
 }
 

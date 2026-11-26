@@ -261,6 +261,11 @@ class SvsGemConfig : public BaseConfig {
     // Path to a codebook pretrained by GemTrainingData. Empty: train it from the segment
     // data during Train() as before.
     CFG_STRING gem_codebook_path;
+    // Segments with fewer docs than this get the exact flat tier instead of a GEM graph.
+    // 0 disables the flat tier (always GEM). Kept in line by hand with Milvus's
+    // segment.maxSize x 0.85 (in docs): too high sends full segments to the flat tier,
+    // too low makes small segments pay for a GEM build they don't need.
+    CFG_INT gem_flat_tier_max_docs;
     KNOWHERE_DECLARE_CONFIG(SvsGemConfig) {
         KNOWHERE_CONFIG_DECLARE_FIELD(svs_graph_max_degree)
             .description("maximum degree of the GEM graph.")
@@ -307,6 +312,11 @@ class SvsGemConfig : public BaseConfig {
         KNOWHERE_CONFIG_DECLARE_FIELD(gem_codebook_path)
             .description("path to a pretrained codebook. Empty trains it from the segment data.")
             .allow_empty_without_default()
+            .for_train();
+        KNOWHERE_CONFIG_DECLARE_FIELD(gem_flat_tier_max_docs)
+            .description("segments with fewer docs than this get the exact flat tier. 0: always GEM.")
+            .set_default(0)
+            .set_range(0, 1000000000)
             .for_train();
     }
 };

@@ -78,8 +78,18 @@ struct IndexSVSGem : Index {
             const size_t* offsets,
             const svs_runtime::GemTrainingData* training_data);
 
-    // distances: qChamfer, smaller is closer. Missing results get label -1.
-    // params->sel filters doc ids.
+    // Flat tier: exact brute-force MaxSim over every token, no
+    // graph/router/codebook. Mutually exclusive with build(); the two tiers
+    // never coexist in one index.
+    void build_flat(idx_t n_docs, const float* tokens, const size_t* offsets);
+
+    // True once build_flat() has built, or a loaded record named the flat tier.
+    bool is_flat_tier() const;
+
+    // distances: qChamfer (graph tier) or -MaxSim (flat tier), both
+    // smaller-is-closer, so callers need not branch on tier. Missing results
+    // get label -1. params->sel filters doc ids; the flat tier ignores params'
+    // search_window_size/router_nprobe.
     void search_sets(
             idx_t n_queries,
             const float* query_tokens,
@@ -89,7 +99,7 @@ struct IndexSVSGem : Index {
             idx_t* labels,
             const SearchParameters* params = nullptr) const;
 
-    size_t trained_num_centroids() const; // K
+    size_t trained_num_centroids() const; // K; throws for the flat tier
     size_t memory_usage() const;
 
     // Throws: a Gem index is built once from whole emb_lists, not grown
@@ -108,13 +118,20 @@ struct IndexSVSGem : Index {
     void reset() override;
 
     void serialize_impl(std::ostream& out) const;
-    void deserialize_impl(std::istream& in);
+    // `flat_tier` names which backend the stream holds; the reader must already
+    // know this from the record header (the legacy ISGM record has none and
+    // always means the graph tier).
+    void deserialize_impl(std::istream& in, bool flat_tier = false);
 
    private:
     struct Deleter {
         void operator()(svs_runtime::GemIndex* p) const noexcept;
     };
+    struct FlatDeleter {
+        void operator()(svs_runtime::GemFlatIndex* p) const noexcept;
+    };
     std::unique_ptr<svs_runtime::GemIndex, Deleter> impl;
+    std::unique_ptr<svs_runtime::GemFlatIndex, FlatDeleter> flat_impl;
 };
 
 } // namespace faiss

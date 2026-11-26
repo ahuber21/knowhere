@@ -11,6 +11,7 @@
 
 #if defined(KNOWHERE_WITH_SVS) && defined(FAISS_SVS_HAS_GEM)
 
+#include <chrono>
 #include <fstream>
 #include <limits>
 #include <optional>
@@ -97,6 +98,29 @@ class SvsGemIndexNode : public IndexNode {
             return Status::invalid_args;
         }
 
+        const size_t* lims = dataset->Get<const size_t*>(meta::EMB_LIST_OFFSET);
+        if (lims == nullptr) {
+            LOG_KNOWHERE_ERROR_ << "SVS_GEM requires emb_list data (missing EMB_LIST_OFFSET)";
+            return Status::invalid_args;
+        }
+        size_t num_docs = 0;
+        try {
+            num_docs = GetEmbListCount(dataset);
+        } catch (const std::exception& e) {
+            LOG_KNOWHERE_ERROR_ << "SVS_GEM: " << e.what();
+            return Status::invalid_args;
+        }
+
+        // Below the threshold the segment gets the exact flat tier and never trains or
+        // loads a codebook; Add() reads use_flat_tier_ to build the same way.
+        const auto flat_threshold = static_cast<size_t>(g_cfg.gem_flat_tier_max_docs.value());
+        use_flat_tier_ = flat_threshold > 0 && num_docs < flat_threshold;
+        if (use_flat_tier_) {
+            LOG_KNOWHERE_INFO_ << "SVS_GEM train: tier=flat num_docs=" << num_docs << " train_s=0.000";
+            return Status::success;
+        }
+
+        const auto train_start = std::chrono::steady_clock::now();
         const auto codebook_path = g_cfg.gem_codebook_path.value_or("");
         if (!codebook_path.empty()) {
             std::ifstream in(codebook_path, std::ios::binary);
@@ -112,20 +136,10 @@ class SvsGemIndexNode : public IndexNode {
                 return Status::invalid_args;
             }
             training_data_.reset(raw);
+            const double train_s =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - train_start).count();
+            LOG_KNOWHERE_INFO_ << "SVS_GEM train: tier=gem codebook=loaded train_s=" << train_s;
             return Status::success;
-        }
-
-        const size_t* lims = dataset->Get<const size_t*>(meta::EMB_LIST_OFFSET);
-        if (lims == nullptr) {
-            LOG_KNOWHERE_ERROR_ << "SVS_GEM requires emb_list data (missing EMB_LIST_OFFSET)";
-            return Status::invalid_args;
-        }
-        size_t num_docs = 0;
-        try {
-            num_docs = GetEmbListCount(dataset);
-        } catch (const std::exception& e) {
-            LOG_KNOWHERE_ERROR_ << "SVS_GEM: " << e.what();
-            return Status::invalid_args;
         }
 
         const auto dim = dataset->GetDim();
@@ -150,17 +164,14 @@ class SvsGemIndexNode : public IndexNode {
             return Status::faiss_inner_error;
         }
         training_data_.reset(raw);
+        const double train_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - train_start).count();
+        LOG_KNOWHERE_INFO_ << "SVS_GEM train: tier=gem codebook=trained train_s=" << train_s;
 
         return Status::success;
     }
 
     Status
     Add(const DataSetPtr dataset, std::shared_ptr<Config> cfg, bool use_knowhere_build_pool) override {
-        if (!training_data_) {
-            LOG_KNOWHERE_ERROR_ << "SVS_GEM add called before a successful train.";
-            return Status::empty_index;
-        }
-
         const SvsGemConfig& g_cfg = static_cast<const SvsGemConfig&>(*cfg);
 
         if (g_cfg.emb_list_strategy.value_or("") != meta::EMB_LIST_STRATEGY_GEM) {
@@ -181,14 +192,31 @@ class SvsGemIndexNode : public IndexNode {
             return Status::invalid_args;
         }
 
+        const auto dim = dataset->GetDim();
+        const auto* tokens = static_cast<const float*>(dataset->GetTensor());
+
+        if (use_flat_tier_) {
+            try {
+                auto idx = std::make_unique<faiss::IndexSVSGem>(dim);
+                idx->build_flat(static_cast<faiss::idx_t>(num_docs), tokens, lims);
+                index_ = std::move(idx);
+            } catch (const std::exception& e) {
+                LOG_KNOWHERE_ERROR_ << "SVS GEM flat-tier build error: " << e.what();
+                return Status::faiss_inner_error;
+            }
+            return Status::success;
+        }
+
+        if (!training_data_) {
+            LOG_KNOWHERE_ERROR_ << "SVS_GEM add called before a successful train.";
+            return Status::empty_index;
+        }
+
         auto transport_start = str_to_gem_transport_start(g_cfg.gem_transport_start.value());
         if (!transport_start.has_value()) {
             LOG_KNOWHERE_ERROR_ << "unknown gem_transport_start: " << g_cfg.gem_transport_start.value();
             return Status::invalid_args;
         }
-
-        const auto dim = dataset->GetDim();
-        const auto* tokens = static_cast<const float*>(dataset->GetTensor());
 
         try {
             auto idx = std::make_unique<faiss::IndexSVSGem>(dim);
@@ -448,6 +476,10 @@ class SvsGemIndexNode : public IndexNode {
     // Set by Train(), consumed and cleared by a successful Add(); holds the codebook
     // between the two calls the default IndexNode::Build makes.
     std::unique_ptr<svs_runtime::GemTrainingData, TrainingDataDeleter> training_data_;
+    // Set by Train() from the doc count vs. gem_flat_tier_max_docs; read by Add() to pick
+    // the tier. Search/Serialize/Deserialize need no such flag: they dispatch through
+    // faiss::IndexSVSGem, which tracks its own loaded tier.
+    bool use_flat_tier_ = false;
 };
 
 KNOWHERE_SIMPLE_REGISTER_GLOBAL(SVS_GEM, SvsGemIndexNode, fp32,
