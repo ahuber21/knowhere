@@ -748,7 +748,9 @@ TEST_CASE("Test SVS GEM native rerank", "[svs][gem]") {
     // Checks every returned (id, dist) against the exact brute-force MaxSim for that specific doc:
     // valid regardless of which candidates ANN admitted into the rerank window. bf16 has ~0.4%
     // relative error; this epsilon is generous for the score magnitudes this dataset produces.
-    auto check_scores_match_exact_maxsim = [&](const knowhere::DataSetPtr& result, float epsilon) {
+    // Both bf16 operands round to 8 mantissa bits; observed error on this data is 0.24-0.31% of the score.
+    constexpr float kBf16RelTol = 0.01f;
+    auto check_scores_match_exact_maxsim = [&](const knowhere::DataSetPtr& result, float rel_tol) {
         const auto* ids = result->GetIds();
         const auto* dists = result->GetDistance();
         for (int64_t q = 0; q < num_docs; ++q) {
@@ -761,7 +763,7 @@ TEST_CASE("Test SVS GEM native rerank", "[svs][gem]") {
                 }
                 auto it = std::find_if(exact.begin(), exact.end(), [&](const auto& p) { return p.second == id; });
                 REQUIRE(it != exact.end());
-                REQUIRE(std::abs(dists[q * topk + j] - it->first) < epsilon);
+                REQUIRE(std::abs(dists[q * topk + j] - it->first) <= rel_tol * std::abs(it->first) + 1e-4f);
             }
         }
     };
@@ -785,19 +787,17 @@ TEST_CASE("Test SVS GEM native rerank", "[svs][gem]") {
     SECTION("Native rerank scores match exact MaxSim") {
         auto res = index_native.Search(query_ds, native_conf, nullptr);
         REQUIRE(res.has_value());
-        check_scores_match_exact_maxsim(res.value(), /*epsilon=*/0.5f);
+        check_scores_match_exact_maxsim(res.value(), kBf16RelTol);
     }
 
     SECTION("An index built without kept tokens falls back to Knowhere's own rerank, exactly") {
         // fp32 CalcDistByStorageIds rerank has no bf16 error, so this tolerance is tight.
         auto res = index_fallback.Search(query_ds, fallback_conf, nullptr);
         REQUIRE(res.has_value());
-        check_scores_match_exact_maxsim(res.value(), /*epsilon=*/1e-3f);
+        check_scores_match_exact_maxsim(res.value(), /*rel_tol=*/1e-5f);
     }
 
-    SECTION("Native rerank and the Knowhere fallback agree on the same graph and candidates") {
-        // Same train_ds, same build params and seed, so the two builds produce the same graph and
-        // the same ann_k candidate window per query; only how the window gets reranked differs.
+    SECTION("Native rerank is at least as good as the Knowhere fallback, rank by rank") {
         auto res_native = index_native.Search(query_ds, native_conf, nullptr);
         auto res_fallback = index_fallback.Search(query_ds, fallback_conf, nullptr);
         REQUIRE(res_native.has_value());
@@ -807,10 +807,31 @@ TEST_CASE("Test SVS GEM native rerank", "[svs][gem]") {
         const auto* ids_fallback = res_fallback.value()->GetIds();
         const auto* dists_native = res_native.value()->GetDistance();
         const auto* dists_fallback = res_fallback.value()->GetDistance();
-        for (int64_t i = 0; i < num_docs * topk; ++i) {
-            REQUIRE(ids_native[i] == ids_fallback[i]);
-            // bf16 (native) vs fp32 (fallback): generous epsilon, see check_scores_match_exact_maxsim.
-            REQUIRE(std::abs(dists_native[i] - dists_fallback[i]) < 0.5f);
+        for (int64_t q = 0; q < num_docs; ++q) {
+            auto exact =
+                BruteForceMaxSim(dim, db_tokens, db_offsets, num_docs, q_tokens, q_offsets[q], q_offsets[q + 1]);
+            auto exact_of = [&](int64_t id) {
+                auto it = std::find_if(exact.begin(), exact.end(), [&](const auto& p) { return p.second == id; });
+                REQUIRE(it != exact.end());
+                return it->first;
+            };
+            for (int32_t j = 0; j < topk; ++j) {
+                auto idn = ids_native[q * topk + j];
+                auto idf = ids_fallback[q * topk + j];
+                if (idn < 0 || idf < 0) {
+                    continue;
+                }
+                float native_exact = exact_of(idn);
+                float fallback_exact = exact_of(idf);
+                // Native reranks SVS's whole window, the fallback only the ann_k it is handed: native may only win.
+                REQUIRE(native_exact >= fallback_exact - kBf16RelTol * std::abs(fallback_exact));
+                REQUIRE(std::abs(dists_fallback[q * topk + j] - fallback_exact) <=
+                        1e-5f * std::abs(fallback_exact) + 1e-4f);
+                if (j > 0 && ids_native[q * topk + j - 1] >= 0) {
+                    float prev = exact_of(ids_native[q * topk + j - 1]);
+                    REQUIRE(prev >= native_exact - kBf16RelTol * std::abs(native_exact));
+                }
+            }
         }
     }
 
@@ -860,7 +881,7 @@ TEST_CASE("Test SVS GEM native rerank", "[svs][gem]") {
         // Must still be true native rerank post-reload, not a lucky match with the qCH order:
         // the faiss-level keep_tokens_for_rerank member is build-time-only and defaults to false
         // after a fresh load, so this also exercises search_sets' per-call capability discovery.
-        check_scores_match_exact_maxsim(res.value(), /*epsilon=*/0.5f);
+        check_scores_match_exact_maxsim(res.value(), kBf16RelTol);
     }
 }
 
