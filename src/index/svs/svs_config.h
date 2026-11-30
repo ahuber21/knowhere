@@ -270,6 +270,11 @@ class SvsGemConfig : public BaseConfig {
     // own exact MaxSim re-rank instead of Knowhere's. Costs +50% of the fp32 token store
     // (about 15 GB at 1M passages). False reproduces pre-native-rerank behavior.
     CFG_BOOL gem_native_rerank;
+    // qEMD lower-bound skip aggressiveness for search and robust prune. 0 (default): exact.
+    CFG_FLOAT gem_qemd_skip_s;
+    // E-means refine epochs when the index is built from a pretrained codebook
+    // (gem_codebook_path). 0 (default): off, no refine.
+    CFG_INT gem_codebook_refine_epochs;
     KNOWHERE_DECLARE_CONFIG(SvsGemConfig) {
         KNOWHERE_CONFIG_DECLARE_FIELD(svs_graph_max_degree)
             .description("maximum degree of the GEM graph.")
@@ -325,6 +330,16 @@ class SvsGemConfig : public BaseConfig {
         KNOWHERE_CONFIG_DECLARE_FIELD(gem_native_rerank)
             .description("keep bf16 tokens at build so search can use SVS's own native MaxSim rerank.")
             .set_default(true)
+            .for_train();
+        KNOWHERE_CONFIG_DECLARE_FIELD(gem_qemd_skip_s)
+            .description("qEMD lower-bound skip aggressiveness for search and prune. 0: exact.")
+            .set_default(0.0f)
+            .set_range(0.0f, 10.0f)
+            .for_train();
+        KNOWHERE_CONFIG_DECLARE_FIELD(gem_codebook_refine_epochs)
+            .description("E-means refine epochs from a pretrained codebook. 0: off.")
+            .set_default(0)
+            .set_range(0, 1000000)
             .for_train();
     }
 };

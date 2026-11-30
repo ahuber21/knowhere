@@ -228,6 +228,8 @@ class SvsGemIndexNode : public IndexNode {
             idx->build_router = g_cfg.gem_build_router.value();
             idx->route_inserts = g_cfg.gem_route_inserts.value();
             idx->keep_tokens_for_rerank = g_cfg.gem_native_rerank.value();
+            idx->qemd_skip_s = g_cfg.gem_qemd_skip_s.value();
+            idx->codebook_refine_epochs = static_cast<size_t>(g_cfg.gem_codebook_refine_epochs.value());
 
             if (use_knowhere_build_pool) {
                 KnowhereGemBuildThreadPool pool(ThreadPool::GetGlobalBuildThreadPool());

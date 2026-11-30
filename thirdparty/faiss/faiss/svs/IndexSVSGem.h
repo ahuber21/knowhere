@@ -56,6 +56,10 @@ struct IndexSVSGem : Index {
     bool build_router = true;
     bool route_inserts = false;
     uint32_t seed = 42;
+    // qEMD lower-bound skip aggressiveness for search and prune. 0: exact.
+    float qemd_skip_s = 0.0f;
+    // E-means refine epochs when built from a pretrained codebook. 0: off.
+    size_t codebook_refine_epochs = 0;
     // Opt-in: keeps a bf16 copy of the tokens so search_sets() can honor
     // SearchParametersSVSGem::native_rerank. Build-time only, not serialized: a
     // reloaded index's capability is discovered at search time instead.

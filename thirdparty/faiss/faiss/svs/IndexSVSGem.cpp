@@ -59,6 +59,8 @@ svs_runtime::GemBuildParameters to_gem_build_params(const IndexSVSGem& idx) {
             .seed = idx.seed,
             .keep_tokens_for_rerank = idx.keep_tokens_for_rerank,
             .num_threads = idx.num_threads,
+            .codebook_refine_epochs = idx.codebook_refine_epochs,
+            .qemd_skip_s = idx.qemd_skip_s,
     };
 }
 
