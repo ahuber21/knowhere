@@ -498,9 +498,11 @@ if(__X86_64)
     # Use pre-built SVS runtime bindings (like baseline Faiss does).
     # The tarball ships libsvs_runtime.so with all deps (fmt, spdlog) baked in,
     # plus CMake config files and runtime API headers.
-    # Override: set svs_runtime_DIR to a local unpacked tarball to skip download.
-    find_package(svs_runtime 0.5.0 QUIET)
-    if(NOT svs_runtime_FOUND)
+    # Override: set svs_runtime_DIR to a local runtime install to skip download. The override takes
+    # any version; a version check would reject it silently and link the tarball's fmt v12 instead.
+    if(DEFINED svs_runtime_DIR)
+      find_package(svs_runtime REQUIRED)
+    else()
       include(FetchContent)
       set(SVS_TARBALL_URL
           "https://github.com/intel/ScalableVectorSearch/releases/download/v0.5.0/svs-cpp-runtime-bindings.tar.gz"
